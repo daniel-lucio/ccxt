@@ -2966,7 +2966,19 @@ class ndax extends Exchange {
 
     public function handle_errors(int $code, string $reason, string $url, string $method, array $headers, string $body, mixed $response, ?array $requestHeaders, ?string $requestBody): ?bool {
         if ($code === 404) {
-            throw new AuthenticationError($this->id . ' ' . $body);
+            // A missing route alone does not identify a credential failure.
+            // Never include the signed URL, gateway HTML or echoed request in feedback.
+            $notFound = $this->id . ' HTTP 404 Not Found';
+            $errorMessage = $this->safe_string($response, 'errormsg');
+            $errorCode = $this->safe_string($response, 'errorcode');
+            if (($errorCode === '20') || ($errorMessage === 'Not Authorized')) {
+                throw new PermissionDenied($notFound);
+            }
+            if (($errorMessage !== null) && ($errorMessage !== '')) {
+                $this->throw_exactly_matched_exception($this->exceptions['exact'], $errorMessage, $notFound);
+                $this->throw_broadly_matched_exception($this->exceptions['broad'], $body, $notFound);
+            }
+            throw new ExchangeNotAvailable($notFound);
         }
         if ($response === null) {
             return null;
