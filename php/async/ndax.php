@@ -19,6 +19,7 @@ use const ccxt\TICK_SIZE;
 
 class ndax extends Exchange {
     use \ccxt\NdaxWithdrawalHistory;
+    use \ccxt\NdaxAccountHistory;
 
     public function describe(): array {
         return $this->deep_extend(parent::describe(), array(
@@ -2022,7 +2023,8 @@ class ndax extends Exchange {
         if ($limit !== null) {
             $request['Depth'] = $limit;
         }
-        $response = Async\await($this->privateGetGetTradesHistory($this->extend($request, $paramsOmitted)));
+        $response = $this->ndaxTradePages($this->extend($request, $paramsOmitted), $since, $paramsOmitted,
+            fn ($query) => Async\await($this->privateGetGetTradesHistory($query)));
         //
         //     [
         //         {
@@ -2670,12 +2672,13 @@ class ndax extends Exchange {
         //        ...
         //    ]"
         //
-        return $this->parse_deposits_response($response, $currency, $since, $limit);
+        return $this->ndaxDeposits($response, $omsId, $accountId, $currency, $since, $limit,
+            fn ($query) => Async\await($this->privateGetGetAccountDepositTransactions($query)));
     }
 
     public function parse_deposits_response(mixed $response, ?array $currency, ?int $since, ?int $limit): array {
         if (is_string($response)) {
-            return $this->parse_transactions($this->to_array(json_decode($response, $as_associative_array = true)), $currency, $since, $limit);
+            return $this->parse_transactions($this->ndaxHistoryList($response), $currency, $since, $limit);
         }
         return $this->parse_transactions($response, $currency, $since, $limit);
     }
@@ -2823,7 +2826,7 @@ class ndax extends Exchange {
                 $type = 'withdrawal';
             }
         }
-        $templateForm = $this->parse_json($this->safe_string_2($transaction, 'TemplateForm', 'DepositInfo'));
+        $templateForm = $this->parse_json($this->safe_string_2($transaction, 'TemplateForm', 'DepositInfo', '{}'));
         $updated = $this->safe_integer($transaction, 'LastUpdateTimeStamp');
         if ($templateForm !== null) {
             $updated = $this->safe_integer($templateForm, 'LastUpdated', $updated);
@@ -3065,8 +3068,9 @@ class ndax extends Exchange {
         }
         // PHP decodes both {} and [] as an empty array. Only [] is empty history.
         if ($code === 200 && $response === [] && !str_starts_with(ltrim($body), '[')
-            && basename(parse_url($url, PHP_URL_PATH)) === 'GetWithdrawTickets') {
-            throw new ExchangeError('ndax invalid withdrawal ticket response');
+            && in_array(basename(parse_url($url, PHP_URL_PATH)),
+                ['GetWithdrawTickets', 'GetDeposits', 'GetAccountDepositTransactions', 'GetTradesHistory'], true)) {
+            throw new ExchangeError('ndax invalid history response');
         }
         if ($response === null) {
             return null;
