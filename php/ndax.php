@@ -9,6 +9,8 @@ use Exception; // a common import
 use ccxt\abstract\ndax as Exchange;
 
 class ndax extends Exchange {
+    use \ccxt\NdaxWithdrawalHistory;
+
     public function describe(): array {
         return $this->deep_extend(parent::describe(), array(
             'id' => 'ndax',
@@ -2577,7 +2579,7 @@ class ndax extends Exchange {
         /**
          * fetch all withdrawals made from an account
          *
-         * @see https://apidoc.ndax.io/#getwithdraws
+         * @see https://apidoc.ndax.io/#getwithdrawtickets
          *
          * @param {string} $code unified currency code
          * @param {int} [$since] the earliest time in ms to fetch withdrawals for
@@ -2593,40 +2595,8 @@ class ndax extends Exchange {
         $defaultAccountId = $this->safe_integer_2($this->options, 'accountId', 'AccountId', $this->parse_to_int($this->safe_string($this->safe_dict($this->accounts, 0), 'id')));
         $accountId = $this->safe_integer_2($params, 'accountId', 'AccountId', $defaultAccountId);
         $paramsOmitted = $this->omit($params, array('accountId', 'AccountId'));
-        $currency = null;
-        if ($code !== null) {
-            $currency = $this->currency($code);
-        }
-        $request = array(
-            'omsId' => $omsId,
-            'AccountId' => $accountId,
-        );
-        $response = $this->privateGetGetWithdraws($this->extend($request, $paramsOmitted));
-        //
-        //     [
-        //         {
-        //             "Amount": 0.0,
-        //             "FeeAmount": 0.0,
-        //             "NotionalValue": 0.0,
-        //             "WithdrawId": 0,
-        //             "AssetManagerId": 0,
-        //             "AccountId": 0,
-        //             "AssetId": 0,
-        //             "TemplateForm": "{\"TemplateType\": \"TetherRPCWithdraw\",\"Comment\": \"TestWithdraw\",\"ExternalAddress\": \"ms6C3pKAAr8gRCcnVebs8VRkVrjcvqNYv3\"}",
-        //             "TemplateFormType": "TetherRPCWithdraw",
-        //             "omsId": 0,
-        //             "TicketStatus": 0,
-        //             "TicketNumber": 0,
-        //             "WithdrawTransactionDetails": "",
-        //             "WithdrawType": "",
-        //             "WithdrawCode": "490b4fa3-53fc-44f4-bd29-7e16be86fba3",
-        //             "AssetType": 0,
-        //             "Reaccepted": true,
-        //             "NotionalProductId": 0
-        //         },
-        //     ]
-        //
-        return $this->parse_transactions($response, $currency, $since, $limit);
+        return $this->withdrawalTickets($omsId, $accountId, $code, $since, $limit, $paramsOmitted,
+            fn ($request) => $this->privateGetGetWithdrawTickets($request));
     }
 
     public function parse_transaction_status_by_type(?string $status = null, ?string $type = null): ?string {
@@ -2979,6 +2949,11 @@ class ndax extends Exchange {
                 $this->throw_broadly_matched_exception($this->exceptions['broad'], $body, $notFound);
             }
             throw new ExchangeNotAvailable($notFound);
+        }
+        // PHP decodes both {} and [] as an empty array. Only [] is empty history.
+        if ($code === 200 && $response === [] && !str_starts_with(ltrim($body), '[')
+            && basename(parse_url($url, PHP_URL_PATH)) === 'GetWithdrawTickets') {
+            throw new ExchangeError('ndax invalid withdrawal ticket response');
         }
         if ($response === null) {
             return null;
