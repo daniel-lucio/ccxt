@@ -20,6 +20,7 @@ use const ccxt\TICK_SIZE;
 class ndax extends Exchange {
     use \ccxt\NdaxWithdrawalHistory;
     use \ccxt\NdaxAccountHistory;
+    use \ccxt\NdaxLedger;
 
     public function describe(): array {
         return $this->deep_extend(parent::describe(), array(
@@ -1602,69 +1603,14 @@ class ndax extends Exchange {
             'DepositHold' => 'transaction',
             'MarginHold' => 'trade',
             'ManualHold' => 'trade',
-            'ManualEntry' => 'trade',
+            'ManualEntry' => 'manual',
+            '10' => 'manual',
+            '4' => 'transfer',
             'MarginAcquisition' => 'trade',
             'MarginRelinquish' => 'trade',
             'MarginQuoteHold' => 'trade',
         );
         return $this->safe_string($types, ($type), $type);
-    }
-
-    public function parse_ledger_entry(array $item, ?array $currency = null): array {
-        //
-        //     {
-        //         "TransactionId": 2663709493,
-        //         "ReferenceId": 68,
-        //         "OMSId": 1,
-        //         "AccountId": 449,
-        //         "CR": 10.000000000000000000000000000,
-        //         "DR": 0.0000000000000000000000000000,
-        //         "Counterparty": 3,
-        //         "TransactionType": "Other",
-        //         "ReferenceType": "Deposit",
-        //         "ProductId": 1,
-        //         "Balance": 10.000000000000000000000000000,
-        //         "TimeStamp": 1607532331591
-        //     }
-        //
-        $currencyId = $this->safe_string($item, 'ProductId');
-        $currencyResolved = $this->safe_currency($currencyId, $currency);
-        $credit = $this->safe_string($item, 'CR');
-        $debit = $this->safe_string($item, 'DR');
-        $amount = null;
-        $direction = null;
-        if (Precise::string_lt($credit, '0')) {
-            $amount = $credit;
-            $direction = 'in';
-        } elseif (Precise::string_lt($debit, '0')) {
-            $amount = $debit;
-            $direction = 'out';
-        }
-        $before = null;
-        $after = $this->safe_string($item, 'Balance');
-        if ($direction === 'out') {
-            $before = Precise::string_add($after, $amount);
-        } elseif ($direction === 'in') {
-            $before = Precise::string_max('0', Precise::string_sub($after, $amount));
-        }
-        $timestamp = $this->safe_integer($item, 'TimeStamp');
-        return $this->safe_ledger_entry(array(
-            'info' => $item,
-            'id' => $this->safe_string($item, 'TransactionId'),
-            'direction' => $direction,
-            'account' => $this->safe_string($item, 'AccountId'),
-            'referenceId' => $this->safe_string($item, 'ReferenceId'),
-            'referenceAccount' => $this->safe_string($item, 'Counterparty'),
-            'type' => $this->parse_ledger_entry_type($this->safe_string($item, 'ReferenceType')),
-            'currency' => $this->safe_currency_code($currencyId, $currencyResolved),
-            'amount' => $this->parse_number($amount),
-            'before' => $this->parse_number($before),
-            'after' => $this->parse_number($after),
-            'status' => 'ok',
-            'timestamp' => $timestamp,
-            'datetime' => $this->iso8601($timestamp),
-            'fee' => null,
-        ), $currencyResolved);
     }
 
     public function fetch_ledger(?string $code = null, ?int $since = null, ?int $limit = null, $params = array()): PromiseInterface {
@@ -1681,6 +1627,7 @@ class ndax extends Exchange {
          * @param {int} [$since] timestamp in ms of the earliest ledger entry, default is undefined
          * @param {int} [$limit] max number of ledger entries to return, default is undefined
          * @param {array} [$params] extra parameters specific to the exchange API endpoint
+         * @param {bool} [$params.rejectAtDepth] reject a saturated account-wide Depth before filtering
          * @return {array} a {@link https://docs.ccxt.com/?id=ledger-entry-structure ledger structure}
          */
         $omsId = $this->safe_integer($this->options, 'omsId', 1);
@@ -1695,10 +1642,9 @@ class ndax extends Exchange {
             'omsId' => $omsId,
             'AccountId' => $accountId,
         );
-        if ($limit !== null) {
-            $request['Depth'] = $limit;
-        }
-        $response = Async\await($this->privateGetGetAccountTransactions($this->extend($request, $paramsOmitted)));
+        [$request, $strict] = $this->ndaxLedgerRequest($request, $paramsOmitted, $limit);
+        $response = Async\await($this->privateGetGetAccountTransactions($request));
+        $response = $this->ndaxLedgerRows($response, $request, $strict);
         //
         //     [
         //         {
@@ -3069,7 +3015,7 @@ class ndax extends Exchange {
         // PHP decodes both {} and [] as an empty array. Only [] is empty history.
         if ($code === 200 && $response === [] && !str_starts_with(ltrim($body), '[')
             && in_array(basename(parse_url($url, PHP_URL_PATH)),
-                ['GetWithdrawTickets', 'GetDeposits', 'GetAccountDepositTransactions', 'GetTradesHistory'], true)) {
+                ['GetWithdrawTickets', 'GetDeposits', 'GetAccountDepositTransactions', 'GetTradesHistory', 'GetAccountTransactions'], true)) {
             throw new ExchangeError('ndax invalid history response');
         }
         if ($response === null) {
