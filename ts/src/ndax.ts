@@ -3,7 +3,7 @@
 
 import { sha256 } from '@noble/hashes/sha2.js';
 import Exchange from './abstract/ndax.js';
-import { ExchangeError, AuthenticationError, InsufficientFunds, BadSymbol, OrderNotFound } from './base/errors.js';
+import { ExchangeError, ExchangeNotAvailable, AuthenticationError, PermissionDenied, InsufficientFunds, BadSymbol, OrderNotFound } from './base/errors.js';
 import { TICK_SIZE } from './base/functions/number.js';
 import { Precise } from './base/Precise.js';
 import { totp } from './base/functions/totp.js';
@@ -2795,7 +2795,19 @@ export default class ndax extends Exchange {
 
     override handleErrors (code: int, reason: string, url: string, method: string, headers: Dict, body: string, response: Dict | List | null | undefined, requestHeaders: NullableDict, requestBody: Str): Bool {
         if (code === 404) {
-            throw new AuthenticationError (this.id + ' ' + body);
+            // A missing route alone does not identify a credential failure.
+            // Never include the signed URL, gateway HTML or echoed request in feedback.
+            const notFound = this.id + ' HTTP 404 Not Found';
+            const errorMessage = this.safeString (response, 'errormsg');
+            const errorCode = this.safeString (response, 'errorcode');
+            if ((errorCode === '20') || (errorMessage === 'Not Authorized')) {
+                throw new PermissionDenied (notFound);
+            }
+            if ((errorMessage !== undefined) && (errorMessage !== '')) {
+                this.throwExactlyMatchedException (this.exceptions['exact'], errorMessage, notFound);
+                this.throwBroadlyMatchedException (this.exceptions['broad'], body, notFound);
+            }
+            throw new ExchangeNotAvailable (notFound);
         }
         if (response === undefined) {
             return undefined;

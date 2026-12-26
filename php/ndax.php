@@ -9,6 +9,10 @@ use Exception; // a common import
 use ccxt\abstract\ndax as Exchange;
 
 class ndax extends Exchange {
+    use \ccxt\NdaxWithdrawalHistory;
+    use \ccxt\NdaxAccountHistory;
+    use \ccxt\NdaxLedger;
+
     public function describe(): array {
         return $this->deep_extend(parent::describe(), array(
             'id' => 'ndax',
@@ -1546,69 +1550,14 @@ class ndax extends Exchange {
             'DepositHold' => 'transaction',
             'MarginHold' => 'trade',
             'ManualHold' => 'trade',
-            'ManualEntry' => 'trade',
+            'ManualEntry' => 'manual',
+            '10' => 'manual',
+            '4' => 'transfer',
             'MarginAcquisition' => 'trade',
             'MarginRelinquish' => 'trade',
             'MarginQuoteHold' => 'trade',
         );
         return $this->safe_string($types, ($type), $type);
-    }
-
-    public function parse_ledger_entry(array $item, ?array $currency = null): array {
-        //
-        //     {
-        //         "TransactionId": 2663709493,
-        //         "ReferenceId": 68,
-        //         "OMSId": 1,
-        //         "AccountId": 449,
-        //         "CR": 10.000000000000000000000000000,
-        //         "DR": 0.0000000000000000000000000000,
-        //         "Counterparty": 3,
-        //         "TransactionType": "Other",
-        //         "ReferenceType": "Deposit",
-        //         "ProductId": 1,
-        //         "Balance": 10.000000000000000000000000000,
-        //         "TimeStamp": 1607532331591
-        //     }
-        //
-        $currencyId = $this->safe_string($item, 'ProductId');
-        $currencyResolved = $this->safe_currency($currencyId, $currency);
-        $credit = $this->safe_string($item, 'CR');
-        $debit = $this->safe_string($item, 'DR');
-        $amount = null;
-        $direction = null;
-        if (Precise::string_lt($credit, '0')) {
-            $amount = $credit;
-            $direction = 'in';
-        } elseif (Precise::string_lt($debit, '0')) {
-            $amount = $debit;
-            $direction = 'out';
-        }
-        $before = null;
-        $after = $this->safe_string($item, 'Balance');
-        if ($direction === 'out') {
-            $before = Precise::string_add($after, $amount);
-        } elseif ($direction === 'in') {
-            $before = Precise::string_max('0', Precise::string_sub($after, $amount));
-        }
-        $timestamp = $this->safe_integer($item, 'TimeStamp');
-        return $this->safe_ledger_entry(array(
-            'info' => $item,
-            'id' => $this->safe_string($item, 'TransactionId'),
-            'direction' => $direction,
-            'account' => $this->safe_string($item, 'AccountId'),
-            'referenceId' => $this->safe_string($item, 'ReferenceId'),
-            'referenceAccount' => $this->safe_string($item, 'Counterparty'),
-            'type' => $this->parse_ledger_entry_type($this->safe_string($item, 'ReferenceType')),
-            'currency' => $this->safe_currency_code($currencyId, $currencyResolved),
-            'amount' => $this->parse_number($amount),
-            'before' => $this->parse_number($before),
-            'after' => $this->parse_number($after),
-            'status' => 'ok',
-            'timestamp' => $timestamp,
-            'datetime' => $this->iso8601($timestamp),
-            'fee' => null,
-        ), $currencyResolved);
     }
 
     public function fetch_ledger(?string $code = null, ?int $since = null, ?int $limit = null, $params = array()): array {
@@ -1621,6 +1570,7 @@ class ndax extends Exchange {
          * @param {int} [$since] timestamp in ms of the earliest ledger entry, default is undefined
          * @param {int} [$limit] max number of ledger entries to return, default is undefined
          * @param {array} [$params] extra parameters specific to the exchange API endpoint
+         * @param {bool} [$params.rejectAtDepth] reject a saturated account-wide Depth before filtering
          * @return {array} a {@link https://docs.ccxt.com/?id=ledger-entry-structure ledger structure}
          */
         $omsId = $this->safe_integer($this->options, 'omsId', 1);
@@ -1635,10 +1585,9 @@ class ndax extends Exchange {
             'omsId' => $omsId,
             'AccountId' => $accountId,
         );
-        if ($limit !== null) {
-            $request['Depth'] = $limit;
-        }
-        $response = $this->privateGetGetAccountTransactions($this->extend($request, $paramsOmitted));
+        [$request, $strict] = $this->ndaxLedgerRequest($request, $paramsOmitted, $limit);
+        $response = $this->privateGetGetAccountTransactions($request);
+        $response = $this->ndaxLedgerRows($response, $request, $strict);
         //
         //     [
         //         {
@@ -1951,7 +1900,8 @@ class ndax extends Exchange {
         if ($limit !== null) {
             $request['Depth'] = $limit;
         }
-        $response = $this->privateGetGetTradesHistory($this->extend($request, $paramsOmitted));
+        $response = $this->ndaxTradePages($this->extend($request, $paramsOmitted), $since, $paramsOmitted,
+            fn ($query) => $this->privateGetGetTradesHistory($query));
         //
         //     [
         //         {
@@ -2563,12 +2513,13 @@ class ndax extends Exchange {
         //        ...
         //    ]"
         //
-        return $this->parse_deposits_response($response, $currency, $since, $limit);
+        return $this->ndaxDeposits($response, $omsId, $accountId, $currency, $since, $limit,
+            fn ($query) => $this->privateGetGetAccountDepositTransactions($query));
     }
 
     public function parse_deposits_response(mixed $response, ?array $currency, ?int $since, ?int $limit): array {
         if (is_string($response)) {
-            return $this->parse_transactions($this->to_array(json_decode($response, $as_associative_array = true)), $currency, $since, $limit);
+            return $this->parse_transactions($this->ndaxHistoryList($response), $currency, $since, $limit);
         }
         return $this->parse_transactions($response, $currency, $since, $limit);
     }
@@ -2577,7 +2528,7 @@ class ndax extends Exchange {
         /**
          * fetch all withdrawals made from an account
          *
-         * @see https://apidoc.ndax.io/#getwithdraws
+         * @see https://apidoc.ndax.io/#getwithdrawtickets
          *
          * @param {string} $code unified currency code
          * @param {int} [$since] the earliest time in ms to fetch withdrawals for
@@ -2593,40 +2544,8 @@ class ndax extends Exchange {
         $defaultAccountId = $this->safe_integer_2($this->options, 'accountId', 'AccountId', $this->parse_to_int($this->safe_string($this->safe_dict($this->accounts, 0), 'id')));
         $accountId = $this->safe_integer_2($params, 'accountId', 'AccountId', $defaultAccountId);
         $paramsOmitted = $this->omit($params, array('accountId', 'AccountId'));
-        $currency = null;
-        if ($code !== null) {
-            $currency = $this->currency($code);
-        }
-        $request = array(
-            'omsId' => $omsId,
-            'AccountId' => $accountId,
-        );
-        $response = $this->privateGetGetWithdraws($this->extend($request, $paramsOmitted));
-        //
-        //     [
-        //         {
-        //             "Amount": 0.0,
-        //             "FeeAmount": 0.0,
-        //             "NotionalValue": 0.0,
-        //             "WithdrawId": 0,
-        //             "AssetManagerId": 0,
-        //             "AccountId": 0,
-        //             "AssetId": 0,
-        //             "TemplateForm": "{\"TemplateType\": \"TetherRPCWithdraw\",\"Comment\": \"TestWithdraw\",\"ExternalAddress\": \"ms6C3pKAAr8gRCcnVebs8VRkVrjcvqNYv3\"}",
-        //             "TemplateFormType": "TetherRPCWithdraw",
-        //             "omsId": 0,
-        //             "TicketStatus": 0,
-        //             "TicketNumber": 0,
-        //             "WithdrawTransactionDetails": "",
-        //             "WithdrawType": "",
-        //             "WithdrawCode": "490b4fa3-53fc-44f4-bd29-7e16be86fba3",
-        //             "AssetType": 0,
-        //             "Reaccepted": true,
-        //             "NotionalProductId": 0
-        //         },
-        //     ]
-        //
-        return $this->parse_transactions($response, $currency, $since, $limit);
+        return $this->withdrawalTickets($omsId, $accountId, $code, $since, $limit, $paramsOmitted,
+            fn ($request) => $this->privateGetGetWithdrawTickets($request));
     }
 
     public function parse_transaction_status_by_type(?string $status = null, ?string $type = null): ?string {
@@ -2744,7 +2663,7 @@ class ndax extends Exchange {
                 $type = 'withdrawal';
             }
         }
-        $templateForm = $this->parse_json($this->safe_string_2($transaction, 'TemplateForm', 'DepositInfo'));
+        $templateForm = $this->parse_json($this->safe_string_2($transaction, 'TemplateForm', 'DepositInfo', '{}'));
         $updated = $this->safe_integer($transaction, 'LastUpdateTimeStamp');
         if ($templateForm !== null) {
             $updated = $this->safe_integer($templateForm, 'LastUpdated', $updated);
@@ -2966,7 +2885,25 @@ class ndax extends Exchange {
 
     public function handle_errors(int $code, string $reason, string $url, string $method, array $headers, string $body, mixed $response, ?array $requestHeaders, ?string $requestBody): ?bool {
         if ($code === 404) {
-            throw new AuthenticationError($this->id . ' ' . $body);
+            // A missing route alone does not identify a credential failure.
+            // Never include the signed URL, gateway HTML or echoed request in feedback.
+            $notFound = $this->id . ' HTTP 404 Not Found';
+            $errorMessage = $this->safe_string($response, 'errormsg');
+            $errorCode = $this->safe_string($response, 'errorcode');
+            if (($errorCode === '20') || ($errorMessage === 'Not Authorized')) {
+                throw new PermissionDenied($notFound);
+            }
+            if (($errorMessage !== null) && ($errorMessage !== '')) {
+                $this->throw_exactly_matched_exception($this->exceptions['exact'], $errorMessage, $notFound);
+                $this->throw_broadly_matched_exception($this->exceptions['broad'], $body, $notFound);
+            }
+            throw new ExchangeNotAvailable($notFound);
+        }
+        // PHP decodes both {} and [] as an empty array. Only [] is empty history.
+        if ($code === 200 && $response === [] && !str_starts_with(ltrim($body), '[')
+            && in_array(basename(parse_url($url, PHP_URL_PATH)),
+                ['GetWithdrawTickets', 'GetDeposits', 'GetAccountDepositTransactions', 'GetTradesHistory', 'GetAccountTransactions'], true)) {
+            throw new ExchangeError('ndax invalid history response');
         }
         if ($response === null) {
             return null;

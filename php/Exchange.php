@@ -2013,6 +2013,19 @@ class BaseExchange {
     }
 
     public function parse_json($json_string, $as_associative_array = true) {
+        // NDAX returns unquoted decimals. Casting to strval after json_decode
+        // can round available balances up. Skip strings and keep integer IDs native.
+        if ($this->id === 'ndax' && $this->number === 'strval' && $this->quoteJsonNumbers && is_string($json_string)) {
+            $decimal = <<<'REGEX'
+~"(?:[^"\\]++|\\.)*+"(*SKIP)(*F)
+ | (?:\A|(?<=[\[,: \t\r\n])) -? (?:0|[1-9][0-9]*)
+   (?:\.[0-9]+(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+) (?=\s*(?:[,\]}]|\z))~x
+REGEX;
+            $json_string = preg_replace($decimal, '"$0"', $json_string);
+            if ($json_string === null) {
+                throw new BadResponse('ndax could not preserve JSON decimal precision');
+            }
+        }
         // PHP integers are 64-bit, so json_decode preserves integer ids up to
         // 9223372036854775807 (19 digits) natively; JSON_BIGINT_AS_STRING keeps
         // anything larger as an exact string instead of a lossy double.
