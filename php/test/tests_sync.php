@@ -2048,7 +2048,7 @@ class testMainClass {
         try {
             $call_output = $exchange->safe_value($data, 'output');
             $call_output_str = $exchange->safe_string($data, 'output');
-            $stored_url = $exchange->safe_string($data, 'url');
+            $stored_url = $exchange->safe_string_2($data, 'urlPHP', 'url');
             $this->assert_static_request_output($exchange, $type, $skip_keys, $stored_url, $request_url, $call_output, $output, $call_output_str);
             // optional per-test header pinning. only the keys the fixture lists are compared, so a
             // fixture can pin one auth header without freezing the whole header set. this is the

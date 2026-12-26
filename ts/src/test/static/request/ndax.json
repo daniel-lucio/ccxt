@@ -273,6 +273,7 @@
                 "description": "Fetch My Trades with Symbol since and limit",
                 "method": "fetchMyTrades",
                 "url": "https://api.ndax.io:8443/AP/GetTradesHistory?omsId=1&AccountId=187639&InstrumentId=78&StartTimeStamp=1733626906&Depth=2",
+                "urlPHP": "https://api.ndax.io:8443/AP/GetTradesHistory?omsId=1&AccountId=187639&InstrumentId=78&StartTimeStamp=1733626906&Depth=100&StartIndex=0",
                 "input": [
                   "ADA/CAD",
                   1733626906108,
